@@ -30,6 +30,10 @@ final class RotationSession {
     private let capture = CaptureEngine()
     private let mover = AccessibilityWindowMover()
     private var overlay: OverlayWindow?
+    /// Whether the overlay has replaced the real window yet (see `reveal`).
+    private var revealed = false
+    /// A `beckonHandle` request made before `reveal`, to run once it does.
+    private var beckonPending = false
 
     init(window: SCWindow, degrees: Double = 180, spinning: Bool = false, rpm: Double = 15, spinDirection: SpinDirection = .clockwise) {
         self.window = window
@@ -57,7 +61,12 @@ final class RotationSession {
         guard let pid = window.owningApplication?.processID else {
             return "The selected window has no owning application."
         }
-        guard mover.hide(pid: pid, windowID: windowID, frame: window.frame) else {
+        // Only check the window can be moved for now. Hiding it waits for
+        // the first captured frame (see `reveal`): ScreenCaptureKit takes a
+        // moment to start, and hiding immediately left an empty overlay while
+        // the rotation spring ran, so the window blinked out and only the
+        // tail of the animation was visible once frames arrived.
+        guard mover.prepare(pid: pid, windowID: windowID, frame: window.frame) else {
             return mover.lastFailure ?? "Could not hide the selected window (it may not be movable)."
         }
 
@@ -91,15 +100,20 @@ final class RotationSession {
             self.onChanged?()
         }
         self.overlay = overlay
-        applyRotation()
-        overlay.orderFrontRegardless()
         isRunning = true
+
+        // Fallback in case a first frame is slow to arrive, so the session
+        // never sits invisible; this was the old (immediate) behavior.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.reveal()
+        }
 
         Task { [weak self] in
             guard let self else { return }
             do {
                 try await capture.start(window: window) { [weak self] surface in
                     self?.overlay?.update(surface: surface)
+                    self?.reveal()
                 }
             } catch {
                 let reason = "Could not capture “\(title)”: \(error.localizedDescription)"
@@ -110,6 +124,28 @@ final class RotationSession {
             }
         }
         return nil
+    }
+
+    /// Swaps the real window for the overlay and starts the rotation. Runs
+    /// once, on the first captured frame (or the fallback timeout), so the
+    /// overlay already shows the window's contents, upright and in place,
+    /// when the window is moved away, and the whole animation is visible.
+    private func reveal() {
+        guard isRunning, !revealed, let overlay else { return }
+        revealed = true
+        applyRotation()
+        overlay.orderFrontRegardless()
+        guard mover.hide() else {
+            let reason = mover.lastFailure ?? "Could not hide the selected window (it may not be movable)."
+            stop()
+            onExternalStop?(self)
+            onFailure?(reason)
+            return
+        }
+        if beckonPending {
+            beckonPending = false
+            overlay.beckonHandle()
+        }
     }
 
     func stop() {
@@ -187,13 +223,16 @@ final class RotationSession {
     /// Draws attention to the free-rotation handle (see
     /// `OverlayWindow.beckonHandle`).
     func beckonHandle() {
+        guard revealed else { beckonPending = true; return }
         overlay?.beckonHandle()
     }
 
     // MARK: - Private
 
     private func applyRotation() {
-        guard let overlay else { return }
+        // Before `reveal` the overlay isn't shown yet; it applies the
+        // current state itself when it is.
+        guard revealed, let overlay else { return }
         if spinning {
             overlay.startSpin(rpm: rpm, direction: spinDirection)
         } else {

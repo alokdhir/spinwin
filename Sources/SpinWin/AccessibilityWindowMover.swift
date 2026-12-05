@@ -13,6 +13,9 @@ private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: inout CGW
 final class AccessibilityWindowMover {
     private var movedElement: AXUIElement?
     private var originalPosition: CGPoint?
+    /// Whether `hide()` has actually moved the window off-screen (it may
+    /// still be on-screen between `prepare` and `hide`).
+    private var parked = false
 
     /// Human-readable reason the last `hide` call failed, for surfacing to the user.
     private(set) var lastFailure: String?
@@ -24,10 +27,11 @@ final class AccessibilityWindowMover {
     }
 
     /// Finds the AX window matching `windowID` (falling back to a frame match),
-    /// records its position, and moves it off-screen. Returns false if not
-    /// found, not settable, or the move was rejected.
-    @discardableResult
-    func hide(pid: pid_t, windowID: CGWindowID, frame: CGRect) -> Bool {
+    /// checks it can be moved, and records its position, without moving it
+    /// yet. Returns false if not found or not settable. Split from `hide()`
+    /// so a failure can be reported up front while the actual move waits
+    /// until the overlay has something to show in the window's place.
+    func prepare(pid: pid_t, windowID: CGWindowID, frame: CGRect) -> Bool {
         lastFailure = nil
 
         let appElement = AXUIElementCreateApplication(pid)
@@ -58,6 +62,15 @@ final class AccessibilityWindowMover {
             originalPosition = pos
         }
         movedElement = element
+        return true
+    }
+
+    /// Moves the window found by `prepare` off-screen. Returns false if the
+    /// move was rejected (or `prepare` hasn't succeeded).
+    @discardableResult
+    func hide() -> Bool {
+        lastFailure = nil
+        guard let element = movedElement else { return false }
 
         // Push it past the bottom-right corner of every display, leaving
         // ~1px of overlap. macOS clamps window positions to keep some part
@@ -73,8 +86,9 @@ final class AccessibilityWindowMover {
             movedElement = nil
             return false
         }
+        parked = true
         let actual = position(of: element) ?? target
-        NSLog("SpinWin: off-screen target=\(target) actual=\(actual) frameSize=\(frame.size)")
+        NSLog("SpinWin: off-screen target=\(target) actual=\(actual)")
         return true
     }
 
@@ -98,9 +112,10 @@ final class AccessibilityWindowMover {
     /// given (e.g. wherever the user dragged the overlay to), or back to its
     /// original position otherwise.
     func restore(to position: CGPoint? = nil) {
-        if let element = movedElement, let target = position ?? originalPosition {
+        if parked, let element = movedElement, let target = position ?? originalPosition {
             _ = setPosition(target, on: element)
         }
+        parked = false
         movedElement = nil
         originalPosition = nil
     }
@@ -111,7 +126,7 @@ final class AccessibilityWindowMover {
     /// resolution) leaves the window inside the new, smaller desktop, where it
     /// pops back into view next to its own overlay and breaks the illusion.
     func repark() {
-        guard let element = movedElement else { return }
+        guard parked, let element = movedElement else { return }
         let target = Self.offScreenTarget()
         if let current = position(of: element), current == target { return }
         _ = setPosition(target, on: element)
